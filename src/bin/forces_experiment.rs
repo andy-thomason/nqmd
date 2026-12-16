@@ -1,6 +1,7 @@
 //! Does training on forces reduce the data needed? H3+ against full CI/STO-3G.
 //!
 //! cargo run --release --bin forces_experiment            # full run
+//! cargo run --release --bin forces_experiment -- --long  # control with 8x the training steps
 //! cargo run --release --bin forces_experiment -- --quick # smoke test
 
 #![allow(dead_code)]
@@ -133,6 +134,8 @@ fn run(train: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u6
 
 fn main() {
     let quick = std::env::args().any(|a| a == "--quick");
+    // Control for training length: the key comparisons again, with 8x the optimiser steps.
+    let long = std::env::args().any(|a| a == "--long");
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     if std::env::args().any(|a| a == "--bench") {
         let (pool, val, test) = (dataset(3000, 11, threads), dataset(300, 22, threads), dataset(1000, 33, threads));
@@ -145,6 +148,8 @@ fn main() {
     }
     let (sizes, nval, ntest, steps, seeds): (Vec<usize>, _, _, i32, u64) = if quick {
         (vec![100, 300], 100, 200, 1000, 1)
+    } else if long {
+        (vec![300, 1000, 20000], 1000, 4000, 240_000, 3)
     } else {
         (vec![100, 300, 1000, 3000, 10000, 20000], 1000, 4000, 30000, 3)
     };
@@ -185,6 +190,6 @@ fn main() {
     if quick {
         print!("{csv}");
     } else {
-        std::fs::write("results/forces.csv", &csv).unwrap();
+        std::fs::write(if long { "results/forces_long.csv" } else { "results/forces.csv" }, &csv).unwrap();
     }
 }
