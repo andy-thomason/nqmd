@@ -19,7 +19,7 @@ quantum chemistry method, then (eventually) run molecular dynamics on the networ
 
 ```sh
 cargo test --release
-cargo run --release          # label data, train and evaluate: about 2 minutes on a laptop CPU
+cargo run --release          # label data, train and evaluate: about 17 s on an 8-thread laptop
 ```
 
 ## First result
@@ -35,17 +35,44 @@ evaluated on 2,000 other geometries:
 An energy takes about 7 µs from the net and 330 µs from FCI. "Chemical accuracy"
 is conventionally 1.6 mEh.
 
+![Neural net predictions against full CI](docs/h3plus-fit.png)
+
+## Experiment: does training on forces help?
+
+Yes, a lot. Error on 4,000 test geometries, mean of 3 seeds. Checkpoints are
+selected on a separate validation set.
+
+![Energy and force error against training set size](docs/forces.png)
+
+The plot is at 30k optimiser steps, where the curves flatten because training is
+cut short. The same comparison with 8x the steps (240k):
+
+| Training geometries | Energy MAE, energies only (mEh) | Energy MAE, with forces (mEh) | Force MAE, energies only (mEh/bohr) | Force MAE, with forces (mEh/bohr) |
+| ---: | ---: | ---: | ---: | ---: |
+| 300 | 0.168 | 0.032 | 0.765 | 0.131 |
+| 1,000 | 0.076 | 0.021 | 0.372 | 0.078 |
+| 20,000 | 0.073 | 0.021 | 0.353 | 0.064 |
+
+300 geometries with forces beat 20,000 without, on both measures. Forces come from
+central finite differences of FCI, so each geometry with forces costs 19 FCI calls;
+300 of them is still only 5,700 calls.
+
+```sh
+cargo run --release --bin forces_experiment            # results/forces.csv
+cargo run --release --bin forces_experiment -- --long  # results/forces_long.csv
+```
+
 ## Caveats
 
 - STO-3G is a minimal basis. The net matches FCI/STO-3G, which is itself far from experiment.
 - One system, one charge, H and He integrals only.
-- Trained on energies only. Forces haven't been trained or evaluated, so it isn't ready for MD.
+- Forces are trained and evaluated in the experiment above, but no MD has been run yet.
 - The tail matters: the worst error is well outside chemical accuracy.
-- The 2,000 geometries were also used to monitor training. There is no separate validation set yet.
+- In the first result, the 2,000 geometries were also used to monitor training. The forces experiment uses a separate validation set.
 
 ## Roadmap
 
-- [ ] Analytic forces from the net, and force matching in the loss
+- [x] Forces from the net, and force matching in the loss
 - [ ] Separate validation set, and an ensemble to flag uncertain geometries
 - [ ] MD with an energy conservation test
 - [ ] H₄ to H₁₀, and transfer to sizes not seen in training

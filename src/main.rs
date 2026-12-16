@@ -1,5 +1,6 @@
 //! nqmd: train a neural potential for H3+ against full CI, then test it on unseen geometries.
 
+mod batch;
 mod chem;
 mod net;
 
@@ -54,11 +55,11 @@ fn main() {
         let lr = 3e-3 * (0.01f64).powf(epoch as f64 / epochs as f64);
         for batch in train.chunks(128) {
             let mut g = vec![0.0; PARAMS];
-            for (_, d, e) in batch {
-                let err = net.energy(d) - (e - mean);
-                let s = 2.0 * err / batch.len() as f64;
-                for x in d { net.atom(x, Some((&mut g, s))); }
-            }
+            let items: Vec<_> = batch
+                .iter()
+                .map(|(_, d, e)| batch::Item { desc: d, energy: e - mean, forces: None })
+                .collect();
+            batch::gradient_parallel(&net, &items, batch.len(), &mut g);
             step += 1;
             let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
             for k in 0..PARAMS {
