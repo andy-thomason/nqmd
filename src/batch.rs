@@ -17,7 +17,25 @@ fn dot(a: &V, b: &V) -> f64 {
 }
 #[inline(always)]
 fn tanh(z: &mut V) {
-    for x in z.iter_mut() { *x = x.tanh(); }
+    for x in z.iter_mut() { *x = fast_tanh(*x); }
+}
+
+/// Branchless tanh, so that the lane loop vectorises. Absolute error below 1e-14.
+#[inline(always)]
+fn fast_tanh(x: f64) -> f64 {
+    // tanh(x) = 1 - 2 / (exp(2x) + 1), with exp(y) = 2^k * exp(r), |r| <= ln2 / 2.
+    let y = 2.0 * x.clamp(-20.0, 20.0);
+    const MAGIC: f64 = 6755399441055744.0; // 1.5 * 2^52: adding it rounds to nearest integer
+    let shifted = y * std::f64::consts::LOG2_E + MAGIC;
+    let k = shifted - MAGIC;
+    let r = (y - k * 0.693_147_180_369_123_8) - k * 1.908_214_929_270_587_7e-10;
+    let mut q = 1.0 / 6227020800.0;
+    for c in [479001600.0, 39916800.0, 3628800.0, 362880.0, 40320.0, 5040.0, 720.0, 120.0, 24.0, 6.0, 2.0, 1.0, 1.0] {
+        q = q * r + 1.0 / c;
+    }
+    let ik = shifted.to_bits().wrapping_sub(MAGIC.to_bits());
+    let scale = f64::from_bits(ik.wrapping_add(1023) << 52);
+    1.0 - 2.0 / (q * scale + 1.0)
 }
 
 pub struct Item<'a> {
@@ -194,6 +212,12 @@ mod tests {
         for k in 0..PARAMS {
             assert!((fast[k] - slow[k]).abs() < 1e-10 * (1.0 + slow[k].abs()), "param {k}: {} vs {}", fast[k], slow[k]);
         }
+    }
+
+    #[test]
+    fn fast_tanh_is_accurate() {
+        let worst = (-300_000..=300_000).map(|i| i as f64 * 1e-4).map(|x| (fast_tanh(x) - x.tanh()).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-14, "{worst:e}");
     }
 
     #[test]
