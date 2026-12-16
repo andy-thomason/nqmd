@@ -59,7 +59,7 @@ fn main() {
                 .iter()
                 .map(|(_, d, e)| batch::Item { desc: d, energy: e - mean, forces: None })
                 .collect();
-            batch::gradient(&net, &items, batch.len(), &mut g);
+            batch::gradient_parallel(&net, &items, batch.len(), &mut g);
             step += 1;
             let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
             for k in 0..PARAMS {

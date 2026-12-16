@@ -47,6 +47,22 @@ pub struct Item<'a> {
     pub forces: Option<(&'a [f64], &'a [f64])>,
 }
 
+/// As `gradient`, with the batch split across the rayon thread pool.
+pub fn gradient_parallel(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
+    use rayon::prelude::*;
+    let parts: Vec<Vec<f64>> = items
+        .par_chunks(4 * L)
+        .map(|chunk| {
+            let mut part = vec![0.0; PARAMS];
+            gradient(net, chunk, batch, &mut part);
+            part
+        })
+        .collect();
+    for part in parts {
+        for (a, b) in g.iter_mut().zip(part) { *a += b; }
+    }
+}
+
 struct Cache {
     x: [V; D],
     a1: [V; H],
