@@ -19,13 +19,14 @@ fn madd(a: F, b: F, c: F) -> F {
 fn fma(acc: &mut V, s: F, x: &V) {
     for l in 0..L { acc[l] = madd(s, x[l], acc[l]); }
 }
+/// acc += a * b, lane by lane. No horizontal sum: that happens once, at the end of `gradient`.
 #[inline(always)]
-fn dot(a: &V, b: &V) -> f64 {
-    (0..L).map(|l| (a[l] * b[l]) as f64).sum()
+fn outer(acc: &mut V, a: &V, b: &V) {
+    for l in 0..L { acc[l] = madd(a[l], b[l], acc[l]); }
 }
 #[inline(always)]
-fn hsum(a: &V) -> f64 {
-    a.iter().map(|&x| x as f64).sum()
+fn add(acc: &mut V, s: F, x: &V) {
+    for l in 0..L { acc[l] = madd(s, x[l], acc[l]); }
 }
 #[inline(always)]
 fn tanh(z: &mut V) {
@@ -84,6 +85,8 @@ struct Cache {
 pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
     assert_eq!(g.len(), PARAMS);
     let p: Vec<F> = net.p.iter().map(|&w| w as F).collect();
+    // One vector accumulator per parameter, reduced to a scalar after the last chunk.
+    let mut acc = vec![Z; PARAMS];
     for chunk in items.chunks(L) {
         let na = chunk[0].desc.len();
         let with_forces = chunk[0].forces.is_some();
@@ -146,7 +149,6 @@ pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
         let dir: Vec<[V; D]> = dir64.iter().map(|a| a.map(|v| v.map(|x| x as F))).collect();
         // Lanes past the end of a short chunk have se = 0 and dir = 0, so they contribute nothing.
         let sd: F = if with_forces { 1.0 } else { 0.0 };
-        let sd64 = sd as f64;
         for (atom, c) in caches.iter().enumerate() {
             let (mut u1, mut t1, mut u2, mut t2) = ([Z; H], [Z; H], [Z; H], [Z; H]);
             if with_forces {
@@ -159,10 +161,11 @@ pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
                     for l in 0..L { t2[o][l] = (1.0 - c.a2[o][l] * c.a2[o][l]) * u2[o][l]; }
                 }
             }
-            g[B3] += hsum(&se);
+            add(&mut acc[B3], 1.0, &se);
             let (mut ba1, mut bt1) = ([Z; H], [Z; H]);
             for o in 0..H {
-                g[W3 + o] += dot(&se, &c.a2[o]) + sd64 * hsum(&t2[o]);
+                outer(&mut acc[W3 + o], &se, &c.a2[o]);
+                add(&mut acc[W3 + o], sd, &t2[o]);
                 let (mut bz, mut bu) = (Z, Z);
                 for l in 0..L {
                     let a = c.a2[o][l];
@@ -171,15 +174,16 @@ pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
                     bz[l] = se[l] * p[W3 + o] * s1 + bt2 * u2[o][l] * (-2.0 * a * s1);
                     bu[l] = bt2 * s1;
                 }
-                g[B2 + o] += hsum(&bz);
+                add(&mut acc[B2 + o], 1.0, &bz);
                 for i in 0..H {
                     let w = p[W2 + o * H + i];
                     fma(&mut ba1[i], w, &bz);
                     if with_forces {
-                        g[W2 + o * H + i] += dot(&bz, &c.a1[i]) + dot(&bu, &t1[i]);
+                        outer(&mut acc[W2 + o * H + i], &bz, &c.a1[i]);
+                        outer(&mut acc[W2 + o * H + i], &bu, &t1[i]);
                         fma(&mut bt1[i], w, &bu);
                     } else {
-                        g[W2 + o * H + i] += dot(&bz, &c.a1[i]);
+                        outer(&mut acc[W2 + o * H + i], &bz, &c.a1[i]);
                     }
                 }
             }
@@ -191,12 +195,16 @@ pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
                     bz[l] = ba1[o][l] * s1 + bt1[o][l] * u1[o][l] * (-2.0 * a * s1);
                     bu[l] = bt1[o][l] * s1;
                 }
-                g[B1 + o] += hsum(&bz);
+                add(&mut acc[B1 + o], 1.0, &bz);
                 for i in 0..D {
-                    g[W1 + o * D + i] += dot(&bz, &c.x[i]) + if with_forces { dot(&bu, &dir[atom][i]) } else { 0.0 };
+                    outer(&mut acc[W1 + o * D + i], &bz, &c.x[i]);
+                    if with_forces { outer(&mut acc[W1 + o * D + i], &bu, &dir[atom][i]); }
                 }
             }
         }
+    }
+    for (g, a) in g.iter_mut().zip(&acc) {
+        *g += a.iter().map(|&x| x as f64).sum::<f64>();
     }
 }
 
