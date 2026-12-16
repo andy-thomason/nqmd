@@ -10,9 +10,14 @@ pub const L: usize = 64 / std::mem::size_of::<F>();
 type V = [F; L];
 const Z: V = [0.0; L];
 
+/// a * b + c. Rust never fuses this by itself. Without hardware FMA, `mul_add` is a slow libm call.
+#[inline(always)]
+fn madd(a: F, b: F, c: F) -> F {
+    if cfg!(target_feature = "fma") { a.mul_add(b, c) } else { a * b + c }
+}
 #[inline(always)]
 fn fma(acc: &mut V, s: F, x: &V) {
-    for l in 0..L { acc[l] += s * x[l]; }
+    for l in 0..L { acc[l] = madd(s, x[l], acc[l]); }
 }
 #[inline(always)]
 fn dot(a: &V, b: &V) -> f64 {
@@ -37,7 +42,7 @@ fn fast_tanh(x: f32) -> f32 {
     let r = (y - k * 0.693_359_375) - k * -2.121_944_4e-4;
     let mut q = 1.0 / 5040.0;
     for c in [720.0, 120.0, 24.0, 6.0, 2.0, 1.0, 1.0] {
-        q = q * r + 1.0 / c;
+        q = madd(q, r, 1.0 / c);
     }
     let ik = shifted.to_bits().wrapping_sub(MAGIC.to_bits());
     let scale = f32::from_bits(ik.wrapping_add(127) << 23);
