@@ -4,6 +4,8 @@
 //! cargo run --release --bin forces_experiment -- --quick # smoke test
 
 #![allow(dead_code)]
+#[path = "../batch.rs"]
+mod batch;
 #[path = "../chem.rs"]
 mod chem;
 #[path = "../net.rs"]
@@ -95,28 +97,17 @@ fn run(train: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u6
     let mut best = (f64::INFINITY, net.p.clone());
     for step in 1..=steps {
         let mut g = vec![0.0; PARAMS];
-        for _ in 0..batch {
-            let s = &train[(rng.uniform() * train.len() as f64) as usize];
-            let se = 2.0 * (net.energy(&s.desc) + e0 - s.energy) / batch as f64;
-            if forces {
-                let f = predict_forces(&net, s);
-                for i in 0..NA {
-                    // All nine force components fold into one direction per atom.
-                    let mut dir = [0.0; D];
-                    for c in 0..NC {
-                        let w = -2.0 * (f[c] - s.force[c]) / (NC * batch) as f64;
-                        for k in 0..D {
-                            dir[k] += w * s.jac[c][i][k];
-                        }
-                    }
-                    net.atom_dir(&s.desc[i], &dir, Some((&mut g, se, 1.0)));
+        let items: Vec<_> = (0..batch)
+            .map(|_| {
+                let s = &train[(rng.uniform() * train.len() as f64) as usize];
+                batch::Item {
+                    desc: &s.desc,
+                    energy: s.energy - e0,
+                    forces: forces.then(|| (s.jac.as_flattened().as_flattened(), &s.force[..])),
                 }
-            } else {
-                for x in &s.desc {
-                    net.atom(x, Some((&mut g, se)));
-                }
-            }
-        }
+            })
+            .collect();
+        batch::gradient(&net, &items, batch, &mut g);
         let lr = 3e-3 * (0.01f64).powf(step as f64 / steps as f64);
         let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
         for k in 0..PARAMS {

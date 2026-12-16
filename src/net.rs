@@ -5,7 +5,7 @@ use crate::chem::Atom;
 const RADIAL: usize = 12;
 const ANGULAR: usize = 6;
 pub const D: usize = RADIAL + ANGULAR;
-const H: usize = 32;
+pub const H: usize = 32;
 const RC: f64 = 9.0;
 
 fn cutoff(r: f64) -> f64 {
@@ -51,12 +51,12 @@ impl Rng {
     }
 }
 
-const W1: usize = 0;
-const B1: usize = W1 + H * D;
-const W2: usize = B1 + H;
-const B2: usize = W2 + H * H;
-const W3: usize = B2 + H;
-const B3: usize = W3 + H;
+pub const W1: usize = 0;
+pub const B1: usize = W1 + H * D;
+pub const W2: usize = B1 + H;
+pub const B2: usize = W2 + H * H;
+pub const W3: usize = B2 + H;
+pub const B3: usize = W3 + H;
 pub const PARAMS: usize = B3 + 1;
 
 pub struct Mlp { pub p: Vec<f64> }

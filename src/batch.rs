@@ -1,0 +1,203 @@
+//! Batched loss gradient: L samples at a time, one per SIMD lane.
+//! `Mlp::atom` and `Mlp::atom_dir` remain as the scalar reference implementation.
+
+use crate::net::{Mlp, B1, B2, B3, D, H, PARAMS, W1, W2, W3};
+
+pub const L: usize = 8;
+type V = [f64; L];
+const Z: V = [0.0; L];
+
+#[inline(always)]
+fn fma(acc: &mut V, s: f64, x: &V) {
+    for l in 0..L { acc[l] += s * x[l]; }
+}
+#[inline(always)]
+fn dot(a: &V, b: &V) -> f64 {
+    (0..L).map(|l| a[l] * b[l]).sum()
+}
+#[inline(always)]
+fn tanh(z: &mut V) {
+    for x in z.iter_mut() { *x = x.tanh(); }
+}
+
+pub struct Item<'a> {
+    /// One descriptor per atom.
+    pub desc: &'a [[f64; D]],
+    /// Target energy, with any reference energy already subtracted.
+    pub energy: f64,
+    /// (jacobian laid out [coord][atom][D], target force per coord), if training on forces.
+    pub forces: Option<(&'a [f64], &'a [f64])>,
+}
+
+struct Cache {
+    x: [V; D],
+    a1: [V; H],
+    a2: [V; H],
+}
+
+/// Accumulates into `g` the gradient of mean(E error^2) + mean(F error^2), averaged over `batch` samples.
+pub fn gradient(net: &Mlp, items: &[Item], batch: usize, g: &mut [f64]) {
+    assert_eq!(g.len(), PARAMS);
+    let p = &net.p;
+    for chunk in items.chunks(L) {
+        let na = chunk[0].desc.len();
+        let with_forces = chunk[0].forces.is_some();
+        let mut caches = Vec::with_capacity(na);
+        let mut dedx = vec![[Z; D]; na];
+        let mut e = Z;
+        for atom in 0..na {
+            let mut c = Cache { x: [Z; D], a1: [Z; H], a2: [Z; H] };
+            for (l, it) in chunk.iter().enumerate() {
+                for k in 0..D { c.x[k][l] = it.desc[atom][k]; }
+            }
+            for o in 0..H {
+                let mut z = [p[B1 + o]; L];
+                for i in 0..D { fma(&mut z, p[W1 + o * D + i], &c.x[i]); }
+                tanh(&mut z);
+                c.a1[o] = z;
+            }
+            for o in 0..H {
+                let mut z = [p[B2 + o]; L];
+                for i in 0..H { fma(&mut z, p[W2 + o * H + i], &c.a1[i]); }
+                tanh(&mut z);
+                c.a2[o] = z;
+            }
+            let mut out = [p[B3]; L];
+            for i in 0..H { fma(&mut out, p[W3 + i], &c.a2[i]); }
+            for l in 0..L { e[l] += out[l]; }
+            if with_forces {
+                // Reverse pass to the inputs gives de/dx, from which every force component follows.
+                let mut d1 = [Z; H];
+                for o in 0..H {
+                    let d2: V = std::array::from_fn(|l| p[W3 + o] * (1.0 - c.a2[o][l] * c.a2[o][l]));
+                    for i in 0..H { fma(&mut d1[i], p[W2 + o * H + i], &d2); }
+                }
+                for o in 0..H {
+                    for l in 0..L { d1[o][l] *= 1.0 - c.a1[o][l] * c.a1[o][l]; }
+                    for i in 0..D { fma(&mut dedx[atom][i], p[W1 + o * D + i], &d1[o]); }
+                }
+            }
+            caches.push(c);
+        }
+        let mut se = Z;
+        let mut dir = vec![[Z; D]; na];
+        for (l, it) in chunk.iter().enumerate() {
+            se[l] = 2.0 * (e[l] - it.energy) / batch as f64;
+            if let Some((jac, target)) = it.forces {
+                let nc = target.len();
+                for c in 0..nc {
+                    let j = &jac[c * na * D..(c + 1) * na * D];
+                    let mut f = 0.0;
+                    for a in 0..na {
+                        for k in 0..D { f -= dedx[a][k][l] * j[a * D + k]; }
+                    }
+                    let w = -2.0 * (f - target[c]) / (nc * batch) as f64;
+                    for a in 0..na {
+                        for k in 0..D { dir[a][k][l] += w * j[a * D + k]; }
+                    }
+                }
+            }
+        }
+        // Lanes past the end of a short chunk have se = 0 and dir = 0, so they contribute nothing.
+        let sd = if with_forces { 1.0 } else { 0.0 };
+        for (atom, c) in caches.iter().enumerate() {
+            let (mut u1, mut t1, mut u2, mut t2) = ([Z; H], [Z; H], [Z; H], [Z; H]);
+            if with_forces {
+                for o in 0..H {
+                    for i in 0..D { fma(&mut u1[o], p[W1 + o * D + i], &dir[atom][i]); }
+                    for l in 0..L { t1[o][l] = (1.0 - c.a1[o][l] * c.a1[o][l]) * u1[o][l]; }
+                }
+                for o in 0..H {
+                    for i in 0..H { fma(&mut u2[o], p[W2 + o * H + i], &t1[i]); }
+                    for l in 0..L { t2[o][l] = (1.0 - c.a2[o][l] * c.a2[o][l]) * u2[o][l]; }
+                }
+            }
+            g[B3] += se.iter().sum::<f64>();
+            let (mut ba1, mut bt1) = ([Z; H], [Z; H]);
+            for o in 0..H {
+                g[W3 + o] += dot(&se, &c.a2[o]) + sd * t2[o].iter().sum::<f64>();
+                let (mut bz, mut bu) = (Z, Z);
+                for l in 0..L {
+                    let a = c.a2[o][l];
+                    let s1 = 1.0 - a * a;
+                    let bt2 = sd * p[W3 + o];
+                    bz[l] = se[l] * p[W3 + o] * s1 + bt2 * u2[o][l] * (-2.0 * a * s1);
+                    bu[l] = bt2 * s1;
+                }
+                g[B2 + o] += bz.iter().sum::<f64>();
+                for i in 0..H {
+                    let w = p[W2 + o * H + i];
+                    fma(&mut ba1[i], w, &bz);
+                    if with_forces {
+                        g[W2 + o * H + i] += dot(&bz, &c.a1[i]) + dot(&bu, &t1[i]);
+                        fma(&mut bt1[i], w, &bu);
+                    } else {
+                        g[W2 + o * H + i] += dot(&bz, &c.a1[i]);
+                    }
+                }
+            }
+            for o in 0..H {
+                let (mut bz, mut bu) = (Z, Z);
+                for l in 0..L {
+                    let a = c.a1[o][l];
+                    let s1 = 1.0 - a * a;
+                    bz[l] = ba1[o][l] * s1 + bt1[o][l] * u1[o][l] * (-2.0 * a * s1);
+                    bu[l] = bt1[o][l] * s1;
+                }
+                g[B1 + o] += bz.iter().sum::<f64>();
+                for i in 0..D {
+                    g[W1 + o * D + i] += dot(&bz, &c.x[i]) + if with_forces { dot(&bu, &dir[atom][i]) } else { 0.0 };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Rng;
+
+    fn check(with_forces: bool) {
+        let mut rng = Rng(42);
+        let net = Mlp::new(&mut rng);
+        let (n, na, nc) = (13, 3, 9); // 13: deliberately not a multiple of L
+        let mut r = |len: usize| -> Vec<f64> { (0..len).map(|_| rng.uniform() - 0.5).collect() };
+        let desc: Vec<Vec<[f64; D]>> = (0..n).map(|_| (0..na).map(|_| r(D).try_into().unwrap()).collect()).collect();
+        let jac: Vec<Vec<f64>> = (0..n).map(|_| r(nc * na * D)).collect();
+        let force: Vec<Vec<f64>> = (0..n).map(|_| r(nc)).collect();
+        let energy = r(n);
+        let items: Vec<Item> = (0..n).map(|s| Item {
+            desc: &desc[s], energy: energy[s],
+            forces: with_forces.then_some((&jac[s][..], &force[s][..])),
+        }).collect();
+        let mut fast = vec![0.0; PARAMS];
+        gradient(&net, &items, n, &mut fast);
+        let mut slow = vec![0.0; PARAMS];
+        for s in 0..n {
+            let se = 2.0 * (net.energy(&desc[s]) - energy[s]) / n as f64;
+            let mut dir = vec![[0.0; D]; na];
+            if with_forces {
+                for c in 0..nc {
+                    let j = |a: usize| -> [f64; D] { jac[s][(c * na + a) * D..][..D].try_into().unwrap() };
+                    let f: f64 = -(0..na).map(|a| net.atom_dir(&desc[s][a], &j(a), None).1).sum::<f64>();
+                    let w = -2.0 * (f - force[s][c]) / (nc * n) as f64;
+                    for a in 0..na {
+                        for k in 0..D { dir[a][k] += w * j(a)[k]; }
+                    }
+                }
+            }
+            for a in 0..na {
+                net.atom_dir(&desc[s][a], &dir[a], Some((&mut slow, se, 1.0)));
+            }
+        }
+        for k in 0..PARAMS {
+            assert!((fast[k] - slow[k]).abs() < 1e-10 * (1.0 + slow[k].abs()), "param {k}: {} vs {}", fast[k], slow[k]);
+        }
+    }
+
+    #[test]
+    fn batched_energy_gradient_matches_scalar() { check(false); }
+    #[test]
+    fn batched_force_gradient_matches_scalar() { check(true); }
+}
