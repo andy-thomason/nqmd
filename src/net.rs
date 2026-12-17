@@ -51,20 +51,26 @@ impl Rng {
     }
 }
 
-pub const W1: usize = 0;
-pub const B1: usize = W1 + H * D;
+// W1 comes last, so it is the only block whose size depends on the number of descriptors.
+pub const B1: usize = 0;
 pub const W2: usize = B1 + H;
 pub const B2: usize = W2 + H * H;
 pub const W3: usize = B2 + H;
 pub const B3: usize = W3 + H;
-pub const PARAMS: usize = B3 + 1;
+pub const W1: usize = B3 + 1;
+pub const fn params(d: usize) -> usize { W1 + H * d }
+pub const PARAMS: usize = params(D);
 
 pub struct Mlp { pub p: Vec<f64> }
 
 impl Mlp {
     pub fn new(rng: &mut Rng) -> Self {
-        let mut p = vec![0.0; PARAMS];
-        for (range, fan_in) in [(W1..B1, D), (W2..B2, H), (W3..B3, H)] {
+        Self::with_inputs(D, rng)
+    }
+
+    pub fn with_inputs(d: usize, rng: &mut Rng) -> Self {
+        let mut p = vec![0.0; params(d)];
+        for (range, fan_in) in [(W1..params(d), d), (W2..B2, H), (W3..B3, H)] {
             let s = (3.0 / fan_in as f64).sqrt();
             for x in &mut p[range] { *x = (2.0 * rng.uniform() - 1.0) * s; }
         }
@@ -72,7 +78,7 @@ impl Mlp {
     }
 
     /// Energy contribution of one atom. If `grad` is given, accumulates scale * dE/dparams.
-    pub fn atom(&self, x: &[f64; D], grad: Option<(&mut [f64], f64)>) -> f64 {
+    pub fn atom<const D: usize>(&self, x: &[f64; D], grad: Option<(&mut [f64], f64)>) -> f64 {
         let p = &self.p;
         let (mut a1, mut a2) = ([0.0; H], [0.0; H]);
         for o in 0..H {
@@ -105,7 +111,7 @@ impl Mlp {
 
     /// Directional derivative of the atomic energy, v . de/dx, which is what forces are made of.
     /// If `grad` is given as (buffer, se, sd), accumulates d/dparams of (se * e + sd * v . de/dx).
-    pub fn atom_dir(&self, x: &[f64; D], v: &[f64; D], grad: Option<(&mut [f64], f64, f64)>) -> (f64, f64) {
+    pub fn atom_dir<const D: usize>(&self, x: &[f64; D], v: &[f64; D], grad: Option<(&mut [f64], f64, f64)>) -> (f64, f64) {
         let p = &self.p;
         let (mut a1, mut a2, mut t1, mut t2) = ([0.0; H], [0.0; H], [0.0; H], [0.0; H]);
         let (mut u1, mut u2) = ([0.0; H], [0.0; H]); // tangents of the pre-activations
@@ -150,7 +156,7 @@ impl Mlp {
         (e, de)
     }
 
-    pub fn energy(&self, desc: &[[f64; D]]) -> f64 {
+    pub fn energy<const D: usize>(&self, desc: &[[f64; D]]) -> f64 {
         desc.iter().map(|x| self.atom(x, None)).sum()
     }
 }
@@ -200,8 +206,8 @@ mod tests {
         let x = describe(&mol())[2];
         let v: [f64; D] = std::array::from_fn(|i| (i as f64).cos());
         let h = 1e-6;
-        let up = net.atom(&std::array::from_fn(|i| x[i] + h * v[i]), None);
-        let down = net.atom(&std::array::from_fn(|i| x[i] - h * v[i]), None);
+        let up = net.atom::<D>(&std::array::from_fn(|i| x[i] + h * v[i]), None);
+        let down = net.atom::<D>(&std::array::from_fn(|i| x[i] - h * v[i]), None);
         assert!(((up - down) / (2.0 * h) - net.atom_dir(&x, &v, None).1).abs() < 1e-6);
     }
 

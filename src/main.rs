@@ -60,7 +60,7 @@ fn main() {
         let blocks = batch::pack(&items);
         for batch in blocks.chunks(128 / batch::L) {
             let mut g = vec![0.0; PARAMS];
-            batch::gradient_parallel(&net, batch, batch.len() * batch::L, &mut g);
+            batch::gradient_parallel(std::slice::from_ref(&net), &[0; 3], batch, batch.len() * batch::L, &mut g);
             step += 1;
             let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
             for k in 0..PARAMS {

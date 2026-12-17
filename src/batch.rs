@@ -10,7 +10,7 @@
 #[cfg(not(all(target_feature = "avx512f", target_feature = "fma")))]
 compile_error!("nqmd requires AVX-512 with FMA. Build on a CPU that has it with -C target-cpu=native, or pass -C target-cpu=x86-64-v4 (check that RUSTFLAGS isn't overriding .cargo/config.toml).");
 
-use crate::net::{Mlp, B1, B2, B3, D, H, PARAMS, W1, W2, W3};
+use crate::net::{params, Mlp, B1, B2, B3, H, W1, W2, W3};
 use std::arch::x86_64::*;
 
 pub const L: usize = 16;
@@ -77,7 +77,7 @@ fn tanh(x: V) -> V {
 }
 
 /// One sample, as the caller holds it. Only used as input to `pack`.
-pub struct Item<'a> {
+pub struct Item<'a, const D: usize> {
     /// One descriptor per atom.
     pub desc: &'a [[f64; D]],
     /// Target energy, with any reference energy already subtracted.
@@ -87,7 +87,7 @@ pub struct Item<'a> {
 }
 
 /// L samples in the layout the kernel wants: the sample (lane) index is innermost.
-pub struct Block {
+pub struct Block<const D: usize> {
     /// [atom][feature], each a vector of L samples.
     desc: Vec<[V; D]>,
     /// [coord * atoms + atom][feature]; empty when not training on forces.
@@ -98,7 +98,7 @@ pub struct Block {
 }
 
 /// Lay samples out in blocks of L. Done once per epoch, outside the training step.
-pub fn pack(items: &[Item]) -> Vec<Block> {
+pub fn pack<const D: usize>(items: &[Item<D>]) -> Vec<Block<D>> {
     assert!(items.len() % L == 0, "pack whole blocks of {L} samples");
     items
         .chunks(L)
@@ -128,13 +128,14 @@ pub fn pack(items: &[Item]) -> Vec<Block> {
 }
 
 /// As `gradient`, with the batch split across the rayon thread pool.
-pub fn gradient_parallel(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
+pub fn gradient_parallel<const D: usize>(nets: &[Mlp], species: &[usize], blocks: &[Block<D>], batch: usize, g: &mut [f64]) {
     use rayon::prelude::*;
+    let g_len = g.len();
     let parts: Vec<Vec<f64>> = blocks
         .par_chunks(2)
         .map(|chunk| {
-            let mut part = vec![0.0; PARAMS];
-            gradient(net, chunk, batch, &mut part);
+            let mut part = vec![0.0; g_len];
+            gradient(nets, species, chunk, batch, &mut part);
             part
         })
         .collect();
@@ -148,13 +149,15 @@ struct Cache {
     a2: [V; H],
 }
 
-/// Accumulates into `g` the gradient of mean(E error^2) + mean(F error^2), averaged over `batch` samples.
-pub fn gradient(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
-    assert_eq!(g.len(), PARAMS);
-    let p: Vec<V> = net.p.iter().map(|&w| V::splat(w as f32)).collect();
+/// `nets` holds one network per element and `species[atom]` says which one each atom uses.
+/// Accumulates into `g` (one block of parameters per network) the gradient of mean(E error^2) + mean(F error^2), averaged over `batch` samples.
+pub fn gradient<const D: usize>(nets: &[Mlp], species: &[usize], blocks: &[Block<D>], batch: usize, g: &mut [f64]) {
+    let np = params(D);
+    assert_eq!(g.len(), nets.len() * np);
+    let weights: Vec<V> = nets.iter().flat_map(|n| &n.p).map(|&w| V::splat(w as f32)).collect();
     let (zero, one) = (V::splat(0.0), V::splat(1.0));
     // One column accumulator per parameter.
-    let mut acc = vec![zero; PARAMS];
+    let mut all_acc = vec![zero; nets.len() * np];
     for b in blocks {
         let (na, nc) = (b.desc.len(), b.force.len());
         let with_forces = nc > 0;
@@ -162,6 +165,7 @@ pub fn gradient(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
         let mut dedx = vec![[zero; D]; na];
         let mut e = [0.0f64; L];
         for atom in 0..na {
+            let p = &weights[species[atom] * np..][..np];
             let x = &b.desc[atom];
             let mut c = Cache { a1: [zero; H], a2: [zero; H] };
             for o in 0..H {
@@ -209,6 +213,8 @@ pub fn gradient(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
         let sd = V::splat(if with_forces { 1.0 } else { 0.0 });
         let minus_two = V::splat(-2.0);
         for (atom, c) in caches.iter().enumerate() {
+            let p = &weights[species[atom] * np..][..np];
+            let acc = &mut all_acc[species[atom] * np..][..np];
             let x = &b.desc[atom];
             let (mut u1, mut t1, mut u2, mut t2) = ([zero; H], [zero; H], [zero; H], [zero; H]);
             if with_forces {
@@ -257,7 +263,7 @@ pub fn gradient(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
         }
     }
     // The one horizontal sum, after all the column sums.
-    for (g, a) in g.iter_mut().zip(&acc) {
+    for (g, a) in g.iter_mut().zip(&all_acc) {
         *g += a.hsum();
     }
 }
@@ -265,7 +271,7 @@ pub fn gradient(net: &Mlp, blocks: &[Block], batch: usize, g: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Rng;
+    use crate::net::{Rng, D, PARAMS};
 
     fn check(with_forces: bool) {
         let mut rng = Rng(42);
@@ -276,12 +282,12 @@ mod tests {
         let jac: Vec<Vec<f64>> = (0..n).map(|_| r(nc * na * D)).collect();
         let force: Vec<Vec<f64>> = (0..n).map(|_| r(nc)).collect();
         let energy = r(n);
-        let items: Vec<Item> = (0..n).map(|s| Item {
+        let items: Vec<Item<D>> = (0..n).map(|s| Item {
             desc: &desc[s], energy: energy[s],
             forces: with_forces.then_some((&jac[s][..], &force[s][..])),
         }).collect();
         let mut fast = vec![0.0; PARAMS];
-        gradient(&net, &pack(&items), n, &mut fast);
+        gradient(std::slice::from_ref(&net), &[0; 3], &pack(&items), n, &mut fast);
         let mut slow = vec![0.0; PARAMS];
         for s in 0..n {
             let se = 2.0 * (net.energy(&desc[s]) - energy[s]) / n as f64;
