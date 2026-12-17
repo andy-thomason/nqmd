@@ -68,11 +68,34 @@ cargo run --release --bin forces_experiment            # results/forces.csv
 cargo run --release --bin forces_experiment -- --long  # results/forces_long.csv
 ```
 
+## Molecular dynamics
+
+Two nets trained on the same 1,000 geometries, with and without forces, then used
+to run H3+ for 5 ps (16 trajectories at 2,000 K, velocity Verlet, 0.1 fs steps).
+Full CI ran the same 16 starting conditions.
+
+![MD on the neural potential against full CI](docs/md.png)
+
+| | Full CI | Net, with forces | Net, energies only |
+| --- | ---: | ---: | ---: |
+| Bending modes, harmonic (cm^-1) | 2116, 2116 | 2090, 2090 (-1.2%) | 1981, 1981 (-6.4%) |
+| Stretch, harmonic (cm^-1) | 3445 | 3412 (-1.0%) | 3414 (-0.9%) |
+| Mean energy error along trajectories (mEh) | | 0.032 | 0.227 |
+| Worst energy conservation error (mEh) | 0.025 | 0.026 | 0.024 |
+| Trajectories leaving the training region | 0/16 | 0/16 | 0/16 |
+| Time for 16 trajectories | 167 s | 2 s | 2 s |
+
+Nothing was trained on frequencies or trajectories.
+
+```sh
+cargo run --release --bin forces_experiment -- --md
+```
+
 ## Caveats
 
 - STO-3G is a minimal basis. The net matches FCI/STO-3G, which is itself far from experiment.
 - One system, one charge, H and He integrals only.
-- Forces are trained and evaluated in the experiment above, but no MD has been run yet.
+- MD has only been tested on H3+, for 5 ps, near equilibrium.
 - The tail matters: the worst error is well outside chemical accuracy.
 - In the first result, the 2,000 geometries were also used to monitor training. The forces experiment uses a separate validation set.
 
@@ -80,7 +103,7 @@ cargo run --release --bin forces_experiment -- --long  # results/forces_long.csv
 
 - [x] Forces from the net, and force matching in the loss
 - [ ] Separate validation set, and an ensemble to flag uncertain geometries
-- [ ] MD with an energy conservation test
+- [x] MD with an energy conservation test
 - [ ] H₄ to H₁₀, and transfer to sizes not seen in training
 - [ ] p orbitals and larger basis sets, or an external teacher (PySCF, ORCA)
 - [ ] Equivariant message passing
