@@ -2,6 +2,7 @@
 //!
 //! cargo run --release --bin forces_experiment            # full run
 //! cargo run --release --bin forces_experiment -- --long  # control with 8x the training steps
+//! cargo run --release --bin forces_experiment -- --md    # molecular dynamics on the trained nets
 //! cargo run --release --bin forces_experiment -- --quick # smoke test
 
 #![allow(dead_code)]
@@ -11,6 +12,8 @@ mod batch;
 mod chem;
 #[path = "../net.rs"]
 mod net;
+#[path = "../md.rs"]
+mod md;
 
 use chem::Atom;
 use nalgebra::Vector3;
@@ -85,8 +88,8 @@ fn energy_mae(net: &Mlp, set: &[Sample], e0: f64) -> f64 {
     1e3 * set.iter().map(|s| (net.energy(&s.desc) + e0 - s.energy).abs()).sum::<f64>() / set.len() as f64
 }
 
-/// Returns (test energy MAE in mEh, test force MAE in mEh/bohr).
-fn run(train: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u64, steps: i32) -> (f64, f64) {
+/// Trains a net, returning it with the reference energy to add to its output.
+fn train(train: &[Sample], val: &[Sample], forces: bool, seed: u64, steps: i32) -> (Mlp, f64) {
     let mut rng = Rng(seed * 7919 + 1);
     let mut net = Mlp::new(&mut rng);
     // Per-atom reference energy, from the training set only.
@@ -143,6 +146,12 @@ fn run(train: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u6
         }
     }
     net.p = best.1;
+    (net, e0)
+}
+
+/// Returns (test energy MAE in mEh, test force MAE in mEh/bohr).
+fn run(data: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u64, steps: i32) -> (f64, f64) {
+    let (net, e0) = train(data, val, forces, seed, steps);
     let mut fe = 0.0;
     for s in test {
         let f = predict_forces(&net, s);
@@ -156,6 +165,9 @@ fn main() {
     // Control for training length: the key comparisons again, with 8x the optimiser steps.
     let long = std::env::args().any(|a| a == "--long");
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    if std::env::args().any(|a| a == "--md") {
+        return md::main(threads);
+    }
     if std::env::args().any(|a| a == "--bench") {
         let (pool, val, test) = (dataset(3000, 11, threads), dataset(300, 22, threads), dataset(1000, 33, threads));
         for forces in [false, true] {
