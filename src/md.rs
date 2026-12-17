@@ -163,6 +163,26 @@ fn initial_conditions() -> Vec<(State, State)> {
     }).collect()
 }
 
+/// Harmonic vibrational wavenumbers (cm^-1) at `x`, from a finite-difference Hessian of the forces.
+fn harmonic(pes: Pes, x: &State) -> Vec<f64> {
+    let h = 2e-3;
+    let mut m = nalgebra::DMatrix::<f64>::zeros(NC, NC);
+    for c in 0..NC {
+        let (mut u, mut d) = (*x, *x);
+        u[c] += h;
+        d[c] -= h;
+        let (fu, fd) = (pes(&u).1, pes(&d).1);
+        for r in 0..NC { m[(r, c)] = -(fu[r] - fd[r]) / (2.0 * h) / MASS; }
+    }
+    let m = (&m + m.transpose()) * 0.5;
+    let mut ev: Vec<f64> = m.symmetric_eigen().eigenvalues.iter().copied().collect();
+    ev.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+    // The three largest are the vibrations; the rest are translations and rotations.
+    let mut nu: Vec<f64> = ev[..3].iter().map(|&l| l.signum() * l.abs().sqrt() * 219474.63).collect();
+    nu.sort_by(f64::total_cmp);
+    nu
+}
+
 fn report(name: &str, runs: &[Run], csv: &mut String) -> Vec<(f64, f64)> {
     let escaped = runs.iter().filter(|r| r.escaped).count();
     let drift = runs.iter().filter(|r| !r.escaped)
@@ -209,11 +229,13 @@ pub fn main(threads: usize) {
     let init = initial_conditions();
     let mut csv = String::new();
     let t = std::time::Instant::now();
+    println!("harmonic, fci:           {:.0?} cm^-1", harmonic(&fci_pes, &init[0].0));
     let runs = run_all(&fci_pes, &init);
     println!("full CI: {TRAJ} trajectories in {:.0?}", t.elapsed());
     report("fci", &runs, &mut csv);
     for (name, (net, e0)) in [("forces", &with), ("energies-only", &without)] {
         let pes = |x: &State| net_pes(net, *e0, x);
+        println!("harmonic, {name:14} {:.0?} cm^-1", harmonic(&pes, &init[0].0));
         let t = std::time::Instant::now();
         let runs = run_all(&pes, &init);
         println!("{name}: {TRAJ} trajectories in {:.0?}", t.elapsed());
