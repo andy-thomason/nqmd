@@ -94,21 +94,40 @@ fn run(train: &[Sample], val: &[Sample], test: &[Sample], forces: bool, seed: u6
     let atom_ref = e0 / NA as f64;
     let e0 = atom_ref * NA as f64;
     let (mut m, mut v) = (vec![0.0; PARAMS], vec![0.0; PARAMS]);
-    let batch = train.len().min(64);
+    let batch = 64;
+    let per_step = batch / batch::L;
+    let mut blocks: Vec<batch::Block> = vec![];
+    let mut cursor = 0;
     let mut best = (f64::INFINITY, net.p.clone());
     for step in 1..=steps {
         let mut g = vec![0.0; PARAMS];
-        let items: Vec<_> = (0..batch)
-            .map(|_| {
-                let s = &train[(rng.uniform() * train.len() as f64) as usize];
-                batch::Item {
-                    desc: &s.desc,
-                    energy: s.energy - e0,
-                    forces: forces.then(|| (s.jac.as_flattened().as_flattened(), &s.force[..])),
+        if cursor == blocks.len() {
+            // New epoch: shuffle and pack. Topped up with reshuffled samples to a whole number of batches.
+            let mut order = vec![];
+            while order.len() < train.len().next_multiple_of(batch) {
+                let mut idx: Vec<usize> = (0..train.len()).collect();
+                for i in (1..idx.len()).rev() {
+                    idx.swap(i, (rng.uniform() * (i + 1) as f64) as usize);
                 }
-            })
-            .collect();
-        batch::gradient(&net, &items, batch, &mut g);
+                order.extend(idx);
+            }
+            order.truncate(train.len().next_multiple_of(batch));
+            let items: Vec<_> = order
+                .iter()
+                .map(|&i| {
+                    let s = &train[i];
+                    batch::Item {
+                        desc: &s.desc,
+                        energy: s.energy - e0,
+                        forces: forces.then(|| (s.jac.as_flattened().as_flattened(), &s.force[..])),
+                    }
+                })
+                .collect();
+            blocks = batch::pack(&items);
+            cursor = 0;
+        }
+        batch::gradient(&net, &blocks[cursor..cursor + per_step], batch, &mut g);
+        cursor += per_step;
         let lr = 3e-3 * (0.01f64).powf(step as f64 / steps as f64);
         let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
         for k in 0..PARAMS {

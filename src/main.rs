@@ -53,13 +53,14 @@ fn main() {
             train.swap(i, (rng.uniform() * (i + 1) as f64) as usize);
         }
         let lr = 3e-3 * (0.01f64).powf(epoch as f64 / epochs as f64);
-        for batch in train.chunks(128) {
+        let items: Vec<_> = train
+            .iter()
+            .map(|(_, d, e)| batch::Item { desc: d, energy: e - mean, forces: None })
+            .collect();
+        let blocks = batch::pack(&items);
+        for batch in blocks.chunks(128 / batch::L) {
             let mut g = vec![0.0; PARAMS];
-            let items: Vec<_> = batch
-                .iter()
-                .map(|(_, d, e)| batch::Item { desc: d, energy: e - mean, forces: None })
-                .collect();
-            batch::gradient_parallel(&net, &items, batch.len(), &mut g);
+            batch::gradient_parallel(&net, batch, batch.len() * batch::L, &mut g);
             step += 1;
             let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));
             for k in 0..PARAMS {
