@@ -17,9 +17,13 @@ quantum chemistry method, then (eventually) run molecular dynamics on the networ
 
 ## Run it
 
+Requires an x86-64 CPU with AVX-512 and FMA (Zen 4/5, Ice Lake server or similar).
+The build fails on anything else, by design. Training runs in f32, 16 samples per
+zmm register; integrals, full CI and finite-difference labels are f64.
+
 ```sh
 cargo test --release
-cargo run --release          # label data, train and evaluate: about 17 s on an 8-thread laptop
+cargo run --release          # label data, train and evaluate: about 7 s on a Ryzen 9 9955HX
 ```
 
 ## First result
@@ -38,6 +42,8 @@ is conventionally 1.6 mEh.
 ![Neural net predictions against full CI](docs/h3plus-fit.png)
 
 ## Experiment: does training on forces help?
+
+(Numbers below are from the original f64 training kernel. The f32 kernel reproduces them within the spread between seeds.)
 
 Yes, a lot. Error on 4,000 test geometries, mean of 3 seeds. Checkpoints are
 selected on a separate validation set.
