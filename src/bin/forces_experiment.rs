@@ -99,7 +99,7 @@ fn train(train: &[Sample], val: &[Sample], forces: bool, seed: u64, steps: i32) 
     let (mut m, mut v) = (vec![0.0; PARAMS], vec![0.0; PARAMS]);
     let batch = 64;
     let per_step = batch / batch::L;
-    let mut blocks: Vec<batch::Block> = vec![];
+    let mut blocks: Vec<batch::Block<D>> = vec![];
     let mut cursor = 0;
     let mut best = (f64::INFINITY, net.p.clone());
     for step in 1..=steps {
@@ -129,7 +129,7 @@ fn train(train: &[Sample], val: &[Sample], forces: bool, seed: u64, steps: i32) 
             blocks = batch::pack(&items);
             cursor = 0;
         }
-        batch::gradient(&net, &blocks[cursor..cursor + per_step], batch, &mut g);
+        batch::gradient(std::slice::from_ref(&net), &[0; NA], &blocks[cursor..cursor + per_step], batch, &mut g);
         cursor += per_step;
         let lr = 3e-3 * (0.01f64).powf(step as f64 / steps as f64);
         let (c1, c2) = (1.0 - 0.9f64.powi(step), 1.0 - 0.999f64.powi(step));

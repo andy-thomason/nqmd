@@ -91,10 +91,36 @@ Nothing was trained on frequencies or trajectories.
 cargo run --release --bin forces_experiment -- --md
 ```
 
+## Water, from DFT
+
+The first system with more than one element. Labels (energies and analytic forces)
+come from PySCF, wB97X/def2-SVP. PySCF is an offline tool that writes a text file:
+descriptors, training, inference and evaluation are all Rust.
+
+![PySCF training data and slices through the DFT surface](docs/h2o-pyscf.png)
+
+One network per element, element-aware descriptors, 3,000 training geometries.
+Pass mark, set in advance: all harmonic frequencies within 2% of DFT.
+
+| | Bend (cm^-1) | Symmetric stretch | Antisymmetric stretch | Energy MAE (mEh) | Force MAE (mEh/bohr) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DFT (teacher) | 1639 | 3893 | 3992 | | |
+| Net, seed 1 | 1644 | 3893 | 3992 | 0.008 | 0.095 |
+| Net, seed 2 | 1645 | 3894 | 3993 | 0.013 | 0.112 |
+| Net, seed 3 | 1646 | 3895 | 3993 | 0.009 | 0.069 |
+
+All three seeds pass, worst error 0.4%. Training and evaluating all three takes 51 s.
+
+```sh
+cargo run --release --bin molecule -- datasets/h2o
+# only needed to regenerate the dataset (needs PySCF):
+OMP_NUM_THREADS=1 .venv/bin/python tools/label.py h2o datasets/h2o
+```
+
 ## Caveats
 
 - STO-3G is a minimal basis. The net matches FCI/STO-3G, which is itself far from experiment.
-- One system, one charge, H and He integrals only.
+- H3+ and H2O only, neutral or +1 singlets.
 - MD has only been tested on H3+, for 5 ps, near equilibrium.
 - The tail matters: the worst error is well outside chemical accuracy.
 - In the first result, the 2,000 geometries were also used to monitor training. The forces experiment uses a separate validation set.
