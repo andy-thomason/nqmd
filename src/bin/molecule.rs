@@ -1,6 +1,8 @@
 //! Train a neural potential on a labelled dataset and compare it with its teacher.
 //!
-//! cargo run --release --bin molecule -- datasets/h2o
+//! cargo run --release --bin molecule -- datasets/h2o                  # train 3 seeds and compare with DFT
+//! cargo run --release --bin molecule -- save datasets/h2o models/h2o.txt  # train one model and save it
+//! cargo run --release --bin molecule -- md models/h2o.txt results/h2o-md.csv  # MD using only the model file
 
 #![allow(dead_code)]
 #[path = "../batch.rs"]
@@ -223,8 +225,92 @@ fn vibrations(model: &Model, z: &[u32], mut x: Vec<f64>) -> (Vec<f64>, Vec<f64>)
     (x, ev[6..].iter().map(|l| l.signum() * l.abs().sqrt() * 219474.63).collect())
 }
 
+impl Model {
+    /// Plain text: atomic numbers, equilibrium geometry (bohr), normalisation, then one line of weights per element.
+    fn save(&self, path: &str, z: &[u32], eq: &[f64]) {
+        let join = |v: &[f64]| v.iter().map(|x| format!("{x:e}")).collect::<Vec<_>>().join(" ");
+        let mut out = format!("{}\n{}\n{}\n", z.iter().map(u32::to_string).collect::<Vec<_>>().join(" "), join(eq), join(&[self.mean, self.scale]));
+        for n in &self.nets {
+            out += &join(&n.p);
+            out += "\n";
+        }
+        if let Some(dir) = std::path::Path::new(path).parent() { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(path, out).unwrap();
+    }
+    fn load(path: &str) -> (Model, Vec<u32>, Vec<f64>) {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let rows: Vec<Vec<f64>> = text.lines().map(|l| l.split_whitespace().map(|v| v.parse().unwrap()).collect()).collect();
+        let z: Vec<u32> = rows[0].iter().map(|&v| v as u32).collect();
+        let nets: Vec<Mlp> = rows[3..].iter().map(|p| Mlp { p: p.clone() }).collect();
+        assert!(nets.len() == NE && nets.iter().all(|n| n.p.len() == params(D)), "model doesn't match this build");
+        let sp = z.iter().map(|&z| species(z)).collect();
+        (Model { nets, sp, mean: rows[2][0], scale: rows[2][1] }, z, rows[1].clone())
+    }
+}
+
+fn md(model_path: &str, out_path: &str) {
+    const AU_FS: f64 = 0.024188843;
+    let (dt_fs, total_fs, kelvin) = (0.1, 10_000.0, 600.0);
+    let (model, z, mut x) = Model::load(model_path);
+    let n = x.len();
+    let m: Vec<f64> = (0..n).map(|c| mass(z[c / 3])).collect();
+    let mut rng = Rng(2026);
+    let mut v: Vec<f64> = m.iter().map(|m| {
+        let (a, b) = (rng.uniform().max(1e-12), rng.uniform());
+        (kelvin * 3.166811563e-6 / m).sqrt() * (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+    }).collect();
+    for k in 0..3 {
+        let p: f64 = (0..n / 3).map(|i| m[3 * i + k] * v[3 * i + k]).sum();
+        let total: f64 = (0..n / 3).map(|i| m[3 * i + k]).sum();
+        for i in 0..n / 3 { v[3 * i + k] -= p / total; }
+    }
+    let join = |v: &[f64]| v.iter().map(|x| format!("{x:.12e}")).collect::<Vec<_>>().join(" ");
+    let mut out = format!("# x0 {}\n# v0 {}\nfs,oh1,oh2,angle,drift_mEh\n", join(&x), join(&v));
+    let dt = dt_fs / AU_FS;
+    let (mut e, mut f) = model.at(&x);
+    let kinetic = |v: &[f64]| 0.5 * v.iter().zip(&m).map(|(v, m)| m * v * v).sum::<f64>();
+    let start = e + kinetic(&v);
+    let mut worst: f64 = 0.0;
+    let t = Instant::now();
+    let steps = (total_fs / dt_fs) as usize;
+    for step in 0..=steps {
+        let drift = 1e3 * (e + kinetic(&v) - start);
+        worst = worst.max(drift.abs());
+        if step % 5 == 0 {
+            let p = |i: usize| Vector3::new(x[3 * i], x[3 * i + 1], x[3 * i + 2]);
+            let (a, b) = (p(1) - p(0), p(2) - p(0));
+            out += &format!("{:.1},{:.6},{:.6},{:.4},{:.6}\n", step as f64 * dt_fs, a.norm() * 0.529177, b.norm() * 0.529177, a.angle(&b).to_degrees(), drift);
+        }
+        for c in 0..n {
+            v[c] += 0.5 * dt * f[c] / m[c];
+            x[c] += dt * v[c];
+        }
+        (e, f) = model.at(&x);
+        for c in 0..n { v[c] += 0.5 * dt * f[c] / m[c]; }
+    }
+    println!("{steps} steps ({} ps) in {:.1?}. worst energy conservation error {worst:.4} mEh", total_fs / 1000.0, t.elapsed());
+    std::fs::write(out_path, out).unwrap();
+}
+
 fn main() {
-    let dir = std::env::args().nth(1).expect("usage: molecule <dataset dir>");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("md") => return md(&args[1], &args[2]),
+        Some("save") => {
+            let [data, val] = ["train", "val"].map(|s| read(&format!("{}/{s}.txt", args[1])));
+            let model = train(&data, &val, 1, 240_000);
+            let z = data[0].z.clone();
+            let reference = std::fs::read_to_string(format!("{}/reference.txt", args[1])).unwrap();
+            let guess: Vec<f64> = reference.lines().filter(|l| l.starts_with("atom"))
+                .flat_map(|l| l.split_whitespace().skip(2).map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>()).collect();
+            let (eq, nu) = vibrations(&model, &z, guess);
+            model.save(&args[2], &z, &eq);
+            println!("saved {}. frequencies at its own minimum: {nu:.0?} cm^-1", args[2]);
+            return;
+        }
+        _ => {}
+    }
+    let dir = args.first().expect("usage: molecule <dataset dir> | save <dataset dir> <model> | md <model> <out.csv>").clone();
     let t = Instant::now();
     let [data, val, test] = ["train", "val", "test"].map(|s| read(&format!("{dir}/{s}.txt")));
     println!("{} / {} / {} frames, {D} descriptors per atom, loaded in {:.1?}", data.len(), val.len(), test.len(), t.elapsed());

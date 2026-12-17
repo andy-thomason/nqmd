@@ -117,6 +117,27 @@ cargo run --release --bin molecule -- datasets/h2o
 OMP_NUM_THREADS=1 .venv/bin/python tools/label.py h2o datasets/h2o
 ```
 
+### Running water on the net alone
+
+A trained model is a small text file. MD needs that file and nothing else: no DFT, no dataset, no Python.
+
+```sh
+cargo run --release --bin molecule -- save datasets/h2o models/h2o.txt
+cargo run --release --bin molecule -- md models/h2o.txt results/h2o-md.csv
+```
+
+The same molecule with the same initial velocities, on the net and on DFT:
+
+![Water MD on the neural net compared with DFT](docs/h2o-md.png)
+
+| Difference from DFT over 150 fs | mean | max |
+| --- | ---: | ---: |
+| O-H bond lengths (A) | 0.0008 | 0.0031 |
+| H-O-H angle (degrees) | 0.021 | 0.052 |
+
+A force evaluation and step takes about 47 us on the net and 0.22 s with PySCF (4 threads).
+10 ps runs in 4.7 s, with energy conserved to 0.0012 mEh.
+
 ## Caveats
 
 - STO-3G is a minimal basis. The net matches FCI/STO-3G, which is itself far from experiment.
